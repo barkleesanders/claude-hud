@@ -54,9 +54,7 @@
     "typescript": "^7.0.2"
   },
   "overrides": {
-    "test-exclude": {
-      "glob": "14.0.8",
-      "minimatch": "11.0.11"
-    }
+    "glob": "^14.0.8",
+    "minimatch": "^11.0.11"
   }
 }
