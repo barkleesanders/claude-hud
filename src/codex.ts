@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import * as readline from 'node:readline';
 import type {
   AgentEntry,
+  RateLimitWindow,
   StdinData,
   TodoItem,
   ToolEntry,
@@ -25,8 +26,8 @@ interface CodexUsagePayload {
   } | null;
   rate_limits?: {
     limit_name?: string | null;
-    primary?: CodexRateLimit;
-    secondary?: CodexRateLimit;
+    primary?: CodexRateLimit | null;
+    secondary?: CodexRateLimit | null;
     credits?: CodexCreditsPayload | null;
     plan_type?: string | null;
     rate_limit_reached_type?: string | null;
@@ -48,7 +49,7 @@ interface CodexRateLimit {
 interface CodexCreditsPayload {
   has_credits?: boolean;
   unlimited?: boolean;
-  balance?: number | null;
+  balance?: number | string | null;
 }
 
 export interface CodexSnapshot {
@@ -347,35 +348,51 @@ function normalizeToolName(name: string): string {
 }
 
 function toUsageData(payload: CodexUsagePayload): UsageData | null {
-  const primary = payload.rate_limits?.primary;
-  const secondary = payload.rate_limits?.secondary;
-  if (!primary || !secondary) return null;
+  const limits = payload.rate_limits;
+  if (!limits) return null;
+
+  // One-window plans send secondary as null, and credits can arrive on their own,
+  // so keep whatever is present instead of requiring both windows.
+  const primary = isObject(limits.primary) ? limits.primary : undefined;
+  const secondary = isObject(limits.secondary) ? limits.secondary : undefined;
+  const credits = isObject(limits.credits) ? limits.credits : undefined;
+  if (!primary && !secondary && !credits) return null;
 
   return {
-    five_hour: {
-      utilization: primary.used_percent ?? 0,
-      resets_at: epochToIso(primary.resets_at),
-      window_minutes: primary.window_minutes,
-    },
-    seven_day: {
-      utilization: secondary.used_percent ?? 0,
-      resets_at: epochToIso(secondary.resets_at),
-      window_minutes: secondary.window_minutes,
-    },
-    codex_credits: payload.rate_limits?.credits
+    five_hour: primary ? toRateLimitWindow(primary) : undefined,
+    seven_day: secondary ? toRateLimitWindow(secondary) : undefined,
+    codex_credits: credits
       ? {
-          has_credits: payload.rate_limits.credits.has_credits === true,
-          unlimited: payload.rate_limits.credits.unlimited === true,
-          balance:
-            typeof payload.rate_limits.credits.balance === 'number'
-              ? payload.rate_limits.credits.balance
-              : null,
+          has_credits: credits.has_credits === true,
+          unlimited: credits.unlimited === true,
+          balance: parseCreditBalance(credits.balance),
         }
       : undefined,
-    limit_name: payload.rate_limits?.limit_name ?? null,
-    plan_type: payload.rate_limits?.plan_type ?? null,
-    rate_limit_reached_type: payload.rate_limits?.rate_limit_reached_type ?? null,
+    limit_name: limits.limit_name ?? null,
+    plan_type: limits.plan_type ?? null,
+    rate_limit_reached_type: limits.rate_limit_reached_type ?? null,
   };
+}
+
+function toRateLimitWindow(limit: CodexRateLimit): RateLimitWindow {
+  return {
+    utilization: limit.used_percent ?? 0,
+    resets_at: epochToIso(limit.resets_at),
+    window_minutes: limit.window_minutes,
+  };
+}
+
+function isObject<T extends object>(value: T | null | undefined): value is T {
+  return typeof value === 'object' && value !== null;
+}
+
+function parseCreditBalance(balance: number | string | null | undefined): number | null {
+  if (typeof balance === 'number') return Number.isFinite(balance) ? balance : null;
+  if (typeof balance === 'string' && balance.trim() !== '') {
+    const parsed = Number(balance.trim());
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
 }
 
 function epochToIso(epochSeconds: number | undefined): string | undefined {

@@ -138,7 +138,7 @@ export async function countCodexConfigs(cwd) {
     return {
         claudeMdCount: countAgentInstructionFiles(cwd),
         rulesCount: countEnabledFeatureFlags(content),
-        mcpCount: countTomlTables(content, 'mcp_servers'),
+        mcpCount: countTomlSubtableNames(content, 'mcp_servers'),
         hooksCount: countHooksJson(hooksPath),
     };
 }
@@ -179,10 +179,74 @@ function countEnabledFeatureFlags(content) {
     const matches = body.match(/^\s*[A-Za-z0-9_]+\s*=\s*true\s*$/gm);
     return matches?.length ?? 0;
 }
-function countTomlTables(content, prefix) {
-    const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`^\\[${escaped}\\.[^\\]]+\\]`, 'gm');
-    return new Set(content.match(re) ?? []).size;
+// Counts the distinct names directly under `prefix` in TOML table headers, so
+// [mcp_servers.github], [mcp_servers.github.env] and
+// [mcp_servers.github.tools.search] count as one server. Quoted names such as
+// [mcp_servers."a.b"] are one name even when they contain dots.
+function countTomlSubtableNames(content, prefix) {
+    const names = new Set();
+    for (const line of content.split(/\r?\n/)) {
+        const keys = parseTomlTableHeader(line);
+        if (keys && keys.length >= 2 && keys[0] === prefix) {
+            names.add(keys[1]);
+        }
+    }
+    return names.size;
+}
+// Parses a standard table header line ([a.b."c.d"]) into its key segments.
+// Returns null for anything else, including array-of-tables headers ([[a]]).
+function parseTomlTableHeader(line) {
+    const text = line.trim();
+    if (!text.startsWith('[') || text.startsWith('[['))
+        return null;
+    const keys = [];
+    let i = 1;
+    const skipSpace = () => {
+        while (text[i] === ' ' || text[i] === '\t')
+            i++;
+    };
+    while (i < text.length) {
+        skipSpace();
+        const ch = text[i];
+        if (ch === '"' || ch === "'") {
+            let j = i + 1;
+            while (j < text.length && text[j] !== ch) {
+                if (ch === '"' && text[j] === '\\')
+                    j++;
+                j++;
+            }
+            if (j >= text.length)
+                return null;
+            const raw = text.slice(i, j + 1);
+            keys.push(ch === '"' ? decodeBasicString(raw) : raw.slice(1, -1));
+            i = j + 1;
+        }
+        else {
+            const match = /^[A-Za-z0-9_-]+/.exec(text.slice(i));
+            if (!match)
+                return null;
+            keys.push(match[0]);
+            i += match[0].length;
+        }
+        skipSpace();
+        if (text[i] === '.') {
+            i++;
+            continue;
+        }
+        if (text[i] !== ']')
+            return null;
+        const rest = text.slice(i + 1).trim();
+        return rest === '' || rest.startsWith('#') ? keys : null;
+    }
+    return null;
+}
+function decodeBasicString(quoted) {
+    try {
+        return JSON.parse(quoted);
+    }
+    catch {
+        return quoted.slice(1, -1);
+    }
 }
 function countHooksJson(filePath) {
     if (!fs.existsSync(filePath))
@@ -191,8 +255,14 @@ function countHooksJson(filePath) {
         const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
         if (Array.isArray(parsed))
             return parsed.length;
-        if (parsed && typeof parsed === 'object')
+        if (parsed && typeof parsed === 'object') {
+            // {"hooks": {"PreToolUse": [...], "Stop": [...]}} counts the events.
+            const { hooks } = parsed;
+            if (hooks && typeof hooks === 'object' && !Array.isArray(hooks)) {
+                return Object.keys(hooks).length;
+            }
             return Object.keys(parsed).length;
+        }
     }
     catch {
         // Ignore malformed local config.
