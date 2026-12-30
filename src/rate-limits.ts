@@ -174,34 +174,75 @@ function makeHeaders(token: string): Record<string, string> {
   };
 }
 
-async function fetchFromApi(token: string): Promise<UsageData | null> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 5000);
+const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
+const REQUEST_TIMEOUT_MS = 5000; // per request, including reading the body
+const DEFAULT_RETRY_DELAY_MS = 500;
+const MAX_RETRY_DELAY_MS = 5000;
 
+interface UsageResponse {
+  status: number;
+  retryAfter: string | null;
+  data: UsageData | null;
+}
+
+/**
+ * Convert a retry-after header to a delay in ms. Only a plain number of
+ * seconds is honored (capped); an HTTP date or anything else falls back to
+ * the default delay.
+ */
+function parseRetryAfterMs(value: string | null): number {
+  if (value === null) return DEFAULT_RETRY_DELAY_MS;
+  const trimmed = value.trim();
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) return DEFAULT_RETRY_DELAY_MS;
+  const seconds = Number(trimmed);
+  if (!Number.isFinite(seconds)) return DEFAULT_RETRY_DELAY_MS;
+  return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
+}
+
+/**
+ * One request with its own abort timeout. The timer stays active until the
+ * body has been read and is always cleared, so a failed or finished request
+ * never leaves a timer holding the process open.
+ */
+async function requestUsage(headers: Record<string, string>): Promise<UsageResponse> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(USAGE_URL, { headers, signal: controller.signal });
+    if (!response.ok) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // Ignore: the body is not needed
+      }
+      return {
+        status: response.status,
+        retryAfter: response.headers.get('retry-after'),
+        data: null,
+      };
+    }
+    const data = (await response.json()) as UsageData;
+    return { status: response.status, retryAfter: null, data };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/** Exported for tests. */
+export async function fetchFromApi(token: string): Promise<UsageData | null> {
   const headers = makeHeaders(token);
 
-  const response = await fetch('https://api.anthropic.com/api/oauth/usage', {
-    headers,
-    signal: controller.signal,
-  });
+  const first = await requestUsage(headers);
 
-  clearTimeout(timeout);
-
-  if (response.status === 429) {
-    // Respect retry-after header if present
-    const retryAfter = response.headers.get('retry-after');
-    const delayMs = retryAfter ? Math.min(parseInt(retryAfter, 10) * 1000, 5000) : 500;
+  if (first.status === 429) {
+    // Respect retry-after header if present, then retry once with its own timeout
+    const delayMs = parseRetryAfterMs(first.retryAfter);
     await new Promise((resolve) => setTimeout(resolve, delayMs));
-
-    const retry = await fetch('https://api.anthropic.com/api/oauth/usage', {
-      headers,
-    });
-    if (!retry.ok) return null;
-    return (await retry.json()) as UsageData;
+    const retry = await requestUsage(headers);
+    return retry.data;
   }
 
-  if (!response.ok) return null;
-  return (await response.json()) as UsageData;
+  return first.data;
 }
 
 function readStaleCache(): UsageData | null {

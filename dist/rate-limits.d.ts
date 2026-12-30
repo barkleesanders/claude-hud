@@ -19,5 +19,7 @@ export interface UsageData {
     iguana_necktie?: RateLimitWindow;
     extra_usage?: ExtraUsage;
 }
+/** Exported for tests. */
+export declare function fetchFromApi(token: string): Promise<UsageData | null>;
 export declare function fetchUsageData(): Promise<UsageData | null>;
 //# sourceMappingURL=rate-limits.d.ts.map
