@@ -1,5 +1,9 @@
 import * as fs from 'node:fs';
 import * as readline from 'node:readline';
+// Claude Code names its subagent tool "Agent"; older versions called it "Task".
+const AGENT_TOOL_NAMES = new Set(['Agent', 'Task']);
+// Claude Code runs an Agent call with no subagent_type as a general-purpose agent.
+const DEFAULT_AGENT_TYPE = 'general-purpose';
 export async function parseTranscript(transcriptPath) {
     const result = {
         tools: [],
@@ -55,11 +59,11 @@ function processEntry(entry, toolMap, agentMap, latestTodos, result) {
                 status: 'running',
                 startTime: timestamp,
             };
-            if (block.name === 'Task') {
+            if (AGENT_TOOL_NAMES.has(block.name)) {
                 const input = block.input;
                 const agentEntry = {
                     id: block.id,
-                    type: input?.subagent_type ?? 'unknown',
+                    type: resolveAgentType(block.name, input?.subagent_type),
                     model: input?.model ?? undefined,
                     description: input?.description ?? undefined,
                     status: 'running',
@@ -91,6 +95,12 @@ function processEntry(entry, toolMap, agentMap, latestTodos, result) {
             }
         }
     }
+}
+function resolveAgentType(toolName, subagentType) {
+    if (typeof subagentType === 'string' && subagentType.trim() !== '') {
+        return subagentType;
+    }
+    return toolName === 'Agent' ? DEFAULT_AGENT_TYPE : 'unknown';
 }
 function extractTarget(toolName, input) {
     if (!input)
