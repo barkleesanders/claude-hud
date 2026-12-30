@@ -18,6 +18,12 @@ interface ContentBlock {
   is_error?: boolean;
 }
 
+// Claude Code names its subagent tool "Agent"; older versions called it "Task".
+const AGENT_TOOL_NAMES = new Set(['Agent', 'Task']);
+
+// Claude Code runs an Agent call with no subagent_type as a general-purpose agent.
+const DEFAULT_AGENT_TYPE = 'general-purpose';
+
 export async function parseTranscript(transcriptPath: string): Promise<TranscriptData> {
   const result: TranscriptData = {
     tools: [],
@@ -87,11 +93,11 @@ function processEntry(
         startTime: timestamp,
       };
 
-      if (block.name === 'Task') {
+      if (AGENT_TOOL_NAMES.has(block.name)) {
         const input = block.input as Record<string, unknown>;
         const agentEntry: AgentEntry = {
           id: block.id,
-          type: (input?.subagent_type as string) ?? 'unknown',
+          type: resolveAgentType(block.name, input?.subagent_type),
           model: (input?.model as string) ?? undefined,
           description: (input?.description as string) ?? undefined,
           status: 'running',
@@ -123,6 +129,13 @@ function processEntry(
       }
     }
   }
+}
+
+function resolveAgentType(toolName: string, subagentType: unknown): string {
+  if (typeof subagentType === 'string' && subagentType.trim() !== '') {
+    return subagentType;
+  }
+  return toolName === 'Agent' ? DEFAULT_AGENT_TYPE : 'unknown';
 }
 
 function extractTarget(toolName: string, input?: Record<string, unknown>): string | undefined {

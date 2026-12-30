@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { parseCodexSession } from '../dist/codex.js';
 import { countConfigs } from '../dist/config-reader.js';
+import { renderAgentsLine } from '../dist/render/agents-line.js';
 import { getContextPercent, getModelName } from '../dist/stdin.js';
 import { buildCodexCommand, buildHudCommand, parseArgs } from '../dist/tmux.js';
 import { parseTranscript } from '../dist/transcript.js';
@@ -209,6 +211,139 @@ test('parseTranscript handles edge-case lines and error statuses', async () => {
     assert.equal(result.agents[0]?.type, 'unknown');
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function parseTranscriptLines(entries) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'claude-hud-'));
+  const filePath = path.join(dir, 'agents.jsonl');
+  await writeFile(filePath, entries.map((entry) => JSON.stringify(entry)).join('\n'), 'utf8');
+  try {
+    return await parseTranscript(filePath);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+const agentToolUse = (name, input, id = 't1') => ({
+  type: 'tool_use',
+  id,
+  name,
+  input,
+});
+
+test('parseTranscript tracks Agent tool calls as agents, not tools', async () => {
+  const result = await parseTranscriptLines([
+    {
+      timestamp: '2024-01-01T00:00:00.000Z',
+      message: {
+        content: [
+          agentToolUse('Agent', {
+            subagent_type: 'Explore',
+            model: 'haiku',
+            description: 'find auth code',
+          }),
+        ],
+      },
+    },
+  ]);
+
+  assert.equal(result.tools.length, 0);
+  assert.equal(result.agents.length, 1);
+  const [agent] = result.agents;
+  assert.equal(agent.id, 't1');
+  assert.equal(agent.type, 'Explore');
+  assert.equal(agent.model, 'haiku');
+  assert.equal(agent.description, 'find auth code');
+  assert.equal(agent.status, 'running');
+  assert.equal(agent.endTime, undefined);
+});
+
+test('parseTranscript completes an Agent when its tool_result arrives', async () => {
+  const result = await parseTranscriptLines([
+    {
+      timestamp: '2024-01-01T00:00:00.000Z',
+      message: { content: [agentToolUse('Agent', { subagent_type: 'Explore' })] },
+    },
+    {
+      timestamp: '2024-01-01T00:00:05.000Z',
+      message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: false }] },
+    },
+  ]);
+
+  assert.equal(result.tools.length, 0);
+  assert.equal(result.agents.length, 1);
+  assert.equal(result.agents[0].status, 'completed');
+  assert.equal(result.agents[0].endTime?.toISOString(), '2024-01-01T00:00:05.000Z');
+});
+
+test('parseTranscript defaults an Agent without subagent_type to general-purpose', async () => {
+  const result = await parseTranscriptLines([
+    {
+      message: {
+        content: [
+          agentToolUse('Agent', { description: 'no type given' }, 'a1'),
+          agentToolUse('Agent', { subagent_type: '', description: 'empty type' }, 'a2'),
+          agentToolUse('Agent', undefined, 'a3'),
+        ],
+      },
+    },
+  ]);
+
+  assert.deepEqual(
+    result.agents.map((agent) => agent.type),
+    ['general-purpose', 'general-purpose', 'general-purpose'],
+  );
+  assert.equal(result.tools.length, 0);
+});
+
+test('parseTranscript treats Agent and Task alike and keeps both out of tools', async () => {
+  const result = await parseTranscriptLines([
+    {
+      message: {
+        content: [
+          agentToolUse('Task', { subagent_type: 'Explore', model: 'haiku' }, 'task-1'),
+          agentToolUse('Agent', { subagent_type: 'Plan', model: 'opus' }, 'agent-1'),
+          { type: 'tool_use', id: 'read-1', name: 'Read', input: { file_path: '/tmp/a.txt' } },
+        ],
+      },
+    },
+    {
+      message: {
+        content: [
+          { type: 'tool_result', tool_use_id: 'task-1' },
+          { type: 'tool_result', tool_use_id: 'agent-1' },
+        ],
+      },
+    },
+  ]);
+
+  assert.deepEqual(
+    result.tools.map((tool) => tool.name),
+    ['Read'],
+  );
+  assert.deepEqual(
+    result.agents.map((agent) => [agent.id, agent.type, agent.model, agent.status]),
+    [
+      ['task-1', 'Explore', 'haiku', 'completed'],
+      ['agent-1', 'Plan', 'opus', 'completed'],
+    ],
+  );
+});
+
+test('Agent and Task calls render the same agents line', async () => {
+  const input = { subagent_type: 'Explore', model: 'haiku', description: 'find auth code' };
+
+  for (const name of ['Agent', 'Task']) {
+    const transcript = await parseTranscriptLines([
+      { timestamp: new Date().toISOString(), message: { content: [agentToolUse(name, input)] } },
+    ]);
+    const line = renderAgentsLine({ transcript });
+    assert.equal(
+      stripVTControlCharacters(line ?? ''),
+      '◐ Explore [haiku]: find auth code (<1s)',
+      name,
+    );
   }
 });
 
